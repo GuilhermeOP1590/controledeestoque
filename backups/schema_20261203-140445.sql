@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict aatzgwZbQtQI49SnK4FtJ2kxoaCTl68OHsq63VnvoUqJssNdDiPBfvVRm1mEG47
+\restrict PRPMVju1TZLuu8oN934nM2VkmXgV3CiAZLk5kTobzyWbA0e9Mvs262KFCm6DFz1
 
 -- Dumped from database version 17.6
 -- Dumped by pg_dump version 17.12 (Ubuntu 17.12-1.pgdg26.04+1)
@@ -563,9 +563,18 @@ CREATE FUNCTION extensions.pgrst_ddl_watch() RETURNS event_trigger
     AS $$
 DECLARE
   cmd record;
+  obj_schema text;
 BEGIN
   FOR cmd IN SELECT * FROM pg_event_trigger_ddl_commands()
   LOOP
+    -- triggers and rules have no schema of their own (schema_name is NULL),
+    -- so use the schema of the table they belong to
+    obj_schema := CASE
+      WHEN cmd.object_type IN ('trigger', 'rule')
+        THEN (pg_identify_object_as_address(cmd.classid, cmd.objid, cmd.objsubid)).object_names[1]
+      ELSE cmd.schema_name
+    END;
+
     IF cmd.command_tag IN (
       'CREATE SCHEMA', 'ALTER SCHEMA'
     , 'CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO', 'ALTER TABLE'
@@ -579,7 +588,8 @@ BEGIN
     , 'COMMENT'
     )
     -- don't notify in case of CREATE TEMP table or other objects created on pg_temp
-    AND cmd.schema_name is distinct from 'pg_temp'
+    -- also exclude any objects inside Supabase schemas
+    AND COALESCE(obj_schema, '') NOT IN ('pg_temp', 'auth', 'realtime', '_realtime', 'storage')
     THEN
       NOTIFY pgrst, 'reload schema';
     END IF;
@@ -597,9 +607,17 @@ CREATE FUNCTION extensions.pgrst_drop_watch() RETURNS event_trigger
     AS $$
 DECLARE
   obj record;
+  obj_schema text;
 BEGIN
   FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()
   LOOP
+    -- triggers and rules have no schema of their own (schema_name is NULL),
+    -- so use the schema of the table they belonged to
+    obj_schema := CASE
+      WHEN obj.object_type IN ('trigger', 'rule') THEN obj.address_names[1]
+      ELSE obj.schema_name
+    END;
+
     IF obj.object_type IN (
       'schema'
     , 'table'
@@ -612,6 +630,8 @@ BEGIN
     , 'rule'
     )
     AND obj.is_temporary IS false -- no pg_temp objects
+    -- also exclude any objects inside Supabase schemas
+    AND COALESCE(obj_schema, '') NOT IN ('pg_temp', 'auth', 'realtime', '_realtime', 'storage')
     THEN
       NOTIFY pgrst, 'reload schema';
     END IF;
@@ -877,6 +897,494 @@ BEGIN
         END IF;
         v_indice := v_indice + 1;
     END LOOP;
+END;
+$$;
+
+
+--
+-- Name: ferr_corrigir_termo(bigint, uuid, text, text, date, boolean, text, text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ferr_corrigir_termo(p_numero bigint, p_chave uuid, p_tipo text, p_matricula text, p_data_prevista date, p_carga_inicial boolean, p_observacao text, p_usuario text, p_itens jsonb) RETURNS bigint
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    t          termos_ferramenta%ROWTYPE;
+    c          colaboradores%ROWTYPE;
+    f          ferramentas%ROWTYPE;
+    pt         patrimonios_ferramenta%ROWTYPE;
+    p          posse_ferramenta%ROWTYPE;
+    v_filial   TEXT;
+    it         JSONB;
+    v_cod      TEXT;
+    v_qtd      NUMERIC;
+    v_pat      TEXT;
+    v_cond     TEXT;
+    v_custo    NUMERIC;
+    v_saldo    NUMERIC;
+    v_pats_carga TEXT[] := ARRAY[]::TEXT[];
+    v_carga    BOOLEAN := coalesce(p_carga_inicial, FALSE);
+BEGIN
+    IF p_chave IS NULL THEN RAISE EXCEPTION 'Chave de idempotência ausente.'; END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('ferr_corrigir:' || p_chave::TEXT));
+
+    SELECT * INTO t FROM termos_ferramenta WHERE numero = p_numero FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Termo % não encontrado.', p_numero; END IF;
+    -- Já corrigido com esta chave (clique duplo ou repetição após queda de rede).
+    IF t.chave_correcao IS NOT DISTINCT FROM p_chave THEN RETURN t.numero; END IF;
+    IF t.tipo NOT IN ('ENTREGA', 'EMPRESTIMO') THEN
+        RAISE EXCEPTION 'O termo % é de %: só termo de entrega ou empréstimo pode ser corrigido.', p_numero, t.tipo;
+    END IF;
+    IF t.status <> 'EMITIDO' THEN
+        RAISE EXCEPTION 'O termo % está % e não pode ser corrigido: só termo aguardando assinatura.',
+            p_numero, t.status;
+    END IF;
+
+    IF coalesce(trim(p_usuario), '') = '' THEN RAISE EXCEPTION 'Usuário não informado.'; END IF;
+    IF p_tipo NOT IN ('ENTREGA', 'EMPRESTIMO') THEN
+        RAISE EXCEPTION 'Tipo de termo inválido: %', p_tipo;
+    END IF;
+    IF p_itens IS NULL OR jsonb_typeof(p_itens) <> 'array' OR jsonb_array_length(p_itens) = 0 THEN
+        RAISE EXCEPTION 'Inclua ao menos uma ferramenta no termo.';
+    END IF;
+    IF p_tipo = 'EMPRESTIMO' THEN
+        IF p_data_prevista IS NULL OR p_data_prevista < (now() AT TIME ZONE 'America/Sao_Paulo')::date THEN
+            RAISE EXCEPTION 'Empréstimo exige data prevista de devolução a partir de hoje.';
+        END IF;
+        IF v_carga THEN RAISE EXCEPTION 'Carga inicial só vale para entrega permanente.'; END IF;
+    END IF;
+    IF EXISTS (SELECT 1 FROM posse_ferramenta
+                WHERE termo_origem = p_numero AND (situacao <> 'EM_POSSE' OR qtd_devolvida > 0)) THEN
+        RAISE EXCEPTION 'O termo % já teve devolução ou ocorrência e não pode ser corrigido.', p_numero;
+    END IF;
+
+    SELECT * INTO c FROM colaboradores WHERE matricula = p_matricula;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Colaborador % não encontrado.', p_matricula; END IF;
+    IF NOT c.ativo THEN RAISE EXCEPTION 'O colaborador % (%) está desligado.', c.nome, c.matricula; END IF;
+    SELECT nome INTO v_filial FROM filiais WHERE codigo::TEXT = c.cod_filial::TEXT LIMIT 1;
+
+    -- Trava as ferramentas antigas e novas sempre na mesma ordem (evita deadlock).
+    PERFORM 1 FROM ferramentas
+     WHERE codigo IN (SELECT cod_ferramenta FROM posse_ferramenta WHERE termo_origem = p_numero
+                      UNION
+                      SELECT upper(trim(e->>'cod_ferramenta')) FROM jsonb_array_elements(p_itens) e)
+     ORDER BY codigo FOR UPDATE;
+
+    -- 1. Estorno dos itens antigos.
+    FOR p IN SELECT * FROM posse_ferramenta WHERE termo_origem = p_numero ORDER BY id LOOP
+        SELECT coalesce(estoque, 0) INTO v_saldo FROM ferramentas WHERE codigo = p.cod_ferramenta;
+        IF t.carga_inicial THEN
+            -- A carga inicial lançou entrada e saída juntas: desfaz as duas (saldo não muda).
+            INSERT INTO movimentos_ferramentaria
+                (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, patrimonio, termo_numero, observacao, usuario)
+            VALUES ('ESTORNO', p.cod_ferramenta, p.quantidade, p.custo_unitario, v_saldo + p.quantidade,
+                    p.patrimonio, p_numero, 'Correção do termo: estorno da saída (carga inicial)', p_usuario),
+                   ('ESTORNO', p.cod_ferramenta, -p.quantidade, p.custo_unitario, v_saldo,
+                    p.patrimonio, p_numero, 'Correção do termo: estorno da entrada (carga inicial)', p_usuario);
+            IF p.patrimonio IS NOT NULL THEN
+                v_pats_carga := array_append(v_pats_carga, p.patrimonio);
+            END IF;
+        ELSE
+            UPDATE ferramentas SET estoque = v_saldo + p.quantidade WHERE codigo = p.cod_ferramenta;
+            INSERT INTO movimentos_ferramentaria
+                (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, patrimonio, termo_numero, observacao, usuario)
+            VALUES ('ESTORNO', p.cod_ferramenta, p.quantidade, p.custo_unitario, v_saldo + p.quantidade,
+                    p.patrimonio, p_numero, 'Correção do termo: volta para a ferramentaria', p_usuario);
+            IF p.patrimonio IS NOT NULL THEN
+                UPDATE patrimonios_ferramenta SET situacao = 'FERRAMENTARIA' WHERE numero = p.patrimonio;
+            END IF;
+        END IF;
+    END LOOP;
+    DELETE FROM posse_ferramenta WHERE termo_origem = p_numero;
+    -- Patrimônio criado pela carga inicial deste termo deixa de existir (pode ser lançado de novo).
+    IF array_length(v_pats_carga, 1) > 0 THEN
+        DELETE FROM patrimonios_ferramenta WHERE numero = ANY (v_pats_carga) AND situacao = 'EM_POSSE';
+    END IF;
+
+    -- 2. Cabeçalho com os dados corrigidos (dados do colaborador da época da correção).
+    UPDATE termos_ferramenta
+       SET tipo = p_tipo, matricula = c.matricula, nome_colaborador = c.nome, funcao = c.funcao,
+           cod_filial = c.cod_filial, nome_filial = v_filial,
+           data_prevista_devolucao = CASE WHEN p_tipo = 'EMPRESTIMO' THEN p_data_prevista END,
+           carga_inicial = v_carga, observacao = nullif(trim(p_observacao), ''),
+           chave_correcao = p_chave, correcoes = coalesce(correcoes, 0) + 1,
+           corrigido_em = now(), corrigido_por = p_usuario
+     WHERE numero = p_numero;
+
+    -- 3. Itens novos: mesmas regras de ferr_emitir_termo.
+    FOR it IN SELECT * FROM jsonb_array_elements(p_itens) LOOP
+        v_cod  := upper(trim(it->>'cod_ferramenta'));
+        v_qtd  := coalesce((it->>'quantidade')::NUMERIC, 0);
+        v_pat  := nullif(upper(trim(coalesce(it->>'patrimonio', ''))), '');
+        v_cond := coalesce(nullif(it->>'condicao', ''), 'NOVA');
+        IF v_cond NOT IN ('NOVA', 'USADA_BOA') THEN RAISE EXCEPTION 'Condição inválida: %', v_cond; END IF;
+        IF v_qtd <= 0 THEN RAISE EXCEPTION 'Quantidade inválida para %.', v_cod; END IF;
+
+        SELECT * INTO f FROM ferramentas WHERE codigo = v_cod;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Ferramenta % não encontrada.', v_cod; END IF;
+        IF NOT f.ativo THEN RAISE EXCEPTION 'A ferramenta % está inativa.', f.codigo; END IF;
+        v_saldo := coalesce(f.estoque, 0);
+
+        IF f.controla_patrimonio THEN
+            IF v_pat IS NULL THEN RAISE EXCEPTION 'Informe o patrimônio da ferramenta %.', f.codigo; END IF;
+            IF v_qtd <> 1 THEN RAISE EXCEPTION 'Ferramenta com patrimônio vai uma unidade por linha (%).', f.codigo; END IF;
+            IF v_carga THEN
+                v_custo := coalesce((it->>'custo_unitario')::NUMERIC, f.custo_reposicao);
+                IF v_custo IS NOT NULL AND v_custo < 0 THEN RAISE EXCEPTION 'Custo negativo em %.', f.codigo; END IF;
+                IF EXISTS (SELECT 1 FROM patrimonios_ferramenta WHERE numero = v_pat) THEN
+                    RAISE EXCEPTION 'O patrimônio % já está cadastrado: use a entrega normal.', v_pat;
+                END IF;
+                INSERT INTO patrimonios_ferramenta (numero, cod_ferramenta, custo_aquisicao, situacao, criado_por)
+                VALUES (v_pat, f.codigo, v_custo, 'EM_POSSE', p_usuario);
+                INSERT INTO movimentos_ferramentaria
+                    (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, patrimonio, termo_numero, observacao, usuario)
+                VALUES ('ENTRADA', f.codigo, 1, v_custo, v_saldo + 1, v_pat, p_numero, 'Carga inicial (já estava com o técnico)', p_usuario),
+                       ('SAIDA_TERMO', f.codigo, -1, v_custo, v_saldo, v_pat, p_numero, NULL, p_usuario);
+            ELSE
+                SELECT * INTO pt FROM patrimonios_ferramenta WHERE numero = v_pat FOR UPDATE;
+                IF NOT FOUND THEN RAISE EXCEPTION 'Patrimônio % não cadastrado.', v_pat; END IF;
+                IF pt.cod_ferramenta <> f.codigo THEN
+                    RAISE EXCEPTION 'O patrimônio % pertence à ferramenta %, não a %.', v_pat, pt.cod_ferramenta, f.codigo;
+                END IF;
+                IF pt.situacao <> 'FERRAMENTARIA' THEN
+                    RAISE EXCEPTION 'O patrimônio % não está disponível na ferramentaria (situação %).', v_pat, pt.situacao;
+                END IF;
+                IF v_saldo < 1 THEN RAISE EXCEPTION 'Saldo da ferramentaria insuficiente para %.', f.codigo; END IF;
+                v_custo := coalesce(pt.custo_aquisicao, f.custo_medio, f.custo_reposicao);
+                UPDATE patrimonios_ferramenta SET situacao = 'EM_POSSE' WHERE numero = v_pat;
+                UPDATE ferramentas SET estoque = v_saldo - 1 WHERE codigo = f.codigo;
+                INSERT INTO movimentos_ferramentaria
+                    (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, patrimonio, termo_numero, usuario)
+                VALUES ('SAIDA_TERMO', f.codigo, -1, v_custo, v_saldo - 1, v_pat, p_numero, p_usuario);
+            END IF;
+        ELSE
+            IF v_pat IS NOT NULL THEN
+                RAISE EXCEPTION 'A ferramenta % não é controlada por patrimônio.', f.codigo;
+            END IF;
+            IF v_carga THEN
+                v_custo := coalesce((it->>'custo_unitario')::NUMERIC, f.custo_reposicao);
+                IF v_custo IS NOT NULL AND v_custo < 0 THEN RAISE EXCEPTION 'Custo negativo em %.', f.codigo; END IF;
+                INSERT INTO movimentos_ferramentaria
+                    (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, termo_numero, observacao, usuario)
+                VALUES ('ENTRADA', f.codigo, v_qtd, v_custo, v_saldo + v_qtd, p_numero, 'Carga inicial (já estava com o técnico)', p_usuario),
+                       ('SAIDA_TERMO', f.codigo, -v_qtd, v_custo, v_saldo, p_numero, NULL, p_usuario);
+            ELSE
+                IF v_qtd > v_saldo THEN
+                    RAISE EXCEPTION 'Saldo da ferramentaria insuficiente para % (disponível %, pedido %).',
+                        f.codigo, v_saldo, v_qtd;
+                END IF;
+                v_custo := coalesce(f.custo_medio, f.custo_reposicao);
+                UPDATE ferramentas SET estoque = v_saldo - v_qtd WHERE codigo = f.codigo;
+                INSERT INTO movimentos_ferramentaria
+                    (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, termo_numero, usuario)
+                VALUES ('SAIDA_TERMO', f.codigo, -v_qtd, v_custo, v_saldo - v_qtd, p_numero, p_usuario);
+            END IF;
+        END IF;
+
+        INSERT INTO posse_ferramenta
+            (termo_origem, matricula, cod_ferramenta, descricao_ferramenta, patrimonio, quantidade,
+             custo_unitario, condicao_entrega, modo, data_prevista_devolucao)
+        VALUES (p_numero, c.matricula, f.codigo, f.descricao, v_pat, v_qtd,
+                round(v_custo, 2), v_cond, p_tipo,
+                CASE WHEN p_tipo = 'EMPRESTIMO' THEN p_data_prevista END);
+    END LOOP;
+
+    RETURN p_numero;
+END;
+$$;
+
+
+--
+-- Name: ferr_emitir_termo(uuid, text, text, date, boolean, text, text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ferr_emitir_termo(p_chave uuid, p_tipo text, p_matricula text, p_data_prevista date, p_carga_inicial boolean, p_observacao text, p_usuario text, p_itens jsonb) RETURNS bigint
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    c          colaboradores%ROWTYPE;
+    f          ferramentas%ROWTYPE;
+    pt         patrimonios_ferramenta%ROWTYPE;
+    v_numero   BIGINT;
+    v_filial   TEXT;
+    it         JSONB;
+    v_cod      TEXT;
+    v_qtd      NUMERIC;
+    v_pat      TEXT;
+    v_cond     TEXT;
+    v_custo    NUMERIC;
+    v_saldo    NUMERIC;
+    v_carga    BOOLEAN := coalesce(p_carga_inicial, FALSE);
+BEGIN
+    IF p_chave IS NULL THEN RAISE EXCEPTION 'Chave de idempotência ausente.'; END IF;
+    -- Duas chamadas simultâneas com a mesma chave: a segunda espera a primeira terminar.
+    PERFORM pg_advisory_xact_lock(hashtext('ferr_termo:' || p_chave::TEXT));
+    SELECT numero INTO v_numero FROM termos_ferramenta WHERE chave_idempotencia = p_chave;
+    IF FOUND THEN RETURN v_numero; END IF;
+
+    IF coalesce(trim(p_usuario), '') = '' THEN RAISE EXCEPTION 'Usuário não informado.'; END IF;
+    IF p_tipo NOT IN ('ENTREGA', 'EMPRESTIMO') THEN
+        RAISE EXCEPTION 'Tipo de termo inválido para emissão: %', p_tipo;
+    END IF;
+    IF p_itens IS NULL OR jsonb_typeof(p_itens) <> 'array' OR jsonb_array_length(p_itens) = 0 THEN
+        RAISE EXCEPTION 'Inclua ao menos uma ferramenta no termo.';
+    END IF;
+    IF p_tipo = 'EMPRESTIMO' THEN
+        -- "hoje" no horário de Brasília (o servidor roda em UTC)
+        IF p_data_prevista IS NULL OR p_data_prevista < (now() AT TIME ZONE 'America/Sao_Paulo')::date THEN
+            RAISE EXCEPTION 'Empréstimo exige data prevista de devolução a partir de hoje.';
+        END IF;
+        IF v_carga THEN RAISE EXCEPTION 'Carga inicial só vale para entrega permanente.'; END IF;
+    END IF;
+
+    SELECT * INTO c FROM colaboradores WHERE matricula = p_matricula;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Colaborador de matrícula % não encontrado.', p_matricula; END IF;
+    IF NOT c.ativo THEN RAISE EXCEPTION 'O colaborador % (%) está desligado.', c.nome, c.matricula; END IF;
+    SELECT nome INTO v_filial FROM filiais WHERE codigo::TEXT = c.cod_filial::TEXT LIMIT 1;
+
+    INSERT INTO termos_ferramenta
+        (chave_idempotencia, tipo, matricula, nome_colaborador, funcao, cod_filial, nome_filial,
+         data_prevista_devolucao, carga_inicial, observacao, registrado_por)
+    VALUES (p_chave, p_tipo, c.matricula, c.nome, c.funcao, c.cod_filial, v_filial,
+            CASE WHEN p_tipo = 'EMPRESTIMO' THEN p_data_prevista END, v_carga,
+            nullif(trim(p_observacao), ''), p_usuario)
+    RETURNING numero INTO v_numero;
+
+    -- Trava as ferramentas sempre na mesma ordem (evita deadlock entre dois PCs).
+    PERFORM 1 FROM ferramentas
+     WHERE codigo IN (SELECT DISTINCT e->>'cod_ferramenta' FROM jsonb_array_elements(p_itens) e)
+     ORDER BY codigo FOR UPDATE;
+
+    FOR it IN SELECT * FROM jsonb_array_elements(p_itens) LOOP
+        v_cod  := upper(trim(it->>'cod_ferramenta'));
+        v_qtd  := coalesce((it->>'quantidade')::NUMERIC, 0);
+        v_pat  := nullif(upper(trim(coalesce(it->>'patrimonio', ''))), '');
+        v_cond := coalesce(nullif(it->>'condicao', ''), 'NOVA');
+        IF v_cond NOT IN ('NOVA', 'USADA_BOA') THEN RAISE EXCEPTION 'Condição inválida: %', v_cond; END IF;
+        IF v_qtd <= 0 THEN RAISE EXCEPTION 'Quantidade inválida para %.', v_cod; END IF;
+
+        SELECT * INTO f FROM ferramentas WHERE codigo = v_cod;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Ferramenta % não encontrada.', v_cod; END IF;
+        IF NOT f.ativo THEN RAISE EXCEPTION 'A ferramenta % está inativa.', f.codigo; END IF;
+        v_saldo := coalesce(f.estoque, 0);
+
+        IF f.controla_patrimonio THEN
+            IF v_pat IS NULL THEN RAISE EXCEPTION 'Informe o patrimônio da ferramenta %.', f.codigo; END IF;
+            IF v_qtd <> 1 THEN RAISE EXCEPTION 'Ferramenta com patrimônio vai uma unidade por linha (%).', f.codigo; END IF;
+            IF v_carga THEN
+                v_custo := coalesce((it->>'custo_unitario')::NUMERIC, f.custo_reposicao);
+                IF v_custo IS NOT NULL AND v_custo < 0 THEN RAISE EXCEPTION 'Custo negativo em %.', f.codigo; END IF;
+                IF EXISTS (SELECT 1 FROM patrimonios_ferramenta WHERE numero = v_pat) THEN
+                    RAISE EXCEPTION 'O patrimônio % já está cadastrado: use a entrega normal.', v_pat;
+                END IF;
+                INSERT INTO patrimonios_ferramenta (numero, cod_ferramenta, custo_aquisicao, situacao, criado_por)
+                VALUES (v_pat, f.codigo, v_custo, 'EM_POSSE', p_usuario);
+                INSERT INTO movimentos_ferramentaria
+                    (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, patrimonio, termo_numero, observacao, usuario)
+                VALUES ('ENTRADA', f.codigo, 1, v_custo, v_saldo + 1, v_pat, v_numero, 'Carga inicial (já estava com o técnico)', p_usuario),
+                       ('SAIDA_TERMO', f.codigo, -1, v_custo, v_saldo, v_pat, v_numero, NULL, p_usuario);
+            ELSE
+                SELECT * INTO pt FROM patrimonios_ferramenta WHERE numero = v_pat FOR UPDATE;
+                IF NOT FOUND THEN RAISE EXCEPTION 'Patrimônio % não cadastrado.', v_pat; END IF;
+                IF pt.cod_ferramenta <> f.codigo THEN
+                    RAISE EXCEPTION 'O patrimônio % pertence à ferramenta %, não a %.', v_pat, pt.cod_ferramenta, f.codigo;
+                END IF;
+                IF pt.situacao <> 'FERRAMENTARIA' THEN
+                    RAISE EXCEPTION 'O patrimônio % não está disponível na ferramentaria (situação %).', v_pat, pt.situacao;
+                END IF;
+                IF v_saldo < 1 THEN RAISE EXCEPTION 'Saldo da ferramentaria insuficiente para %.', f.codigo; END IF;
+                v_custo := coalesce(pt.custo_aquisicao, f.custo_medio, f.custo_reposicao);
+                UPDATE patrimonios_ferramenta SET situacao = 'EM_POSSE' WHERE numero = v_pat;
+                UPDATE ferramentas SET estoque = v_saldo - 1 WHERE codigo = f.codigo;
+                INSERT INTO movimentos_ferramentaria
+                    (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, patrimonio, termo_numero, usuario)
+                VALUES ('SAIDA_TERMO', f.codigo, -1, v_custo, v_saldo - 1, v_pat, v_numero, p_usuario);
+            END IF;
+        ELSE
+            IF v_pat IS NOT NULL THEN
+                RAISE EXCEPTION 'A ferramenta % não é controlada por patrimônio.', f.codigo;
+            END IF;
+            IF v_carga THEN
+                v_custo := coalesce((it->>'custo_unitario')::NUMERIC, f.custo_reposicao);
+                IF v_custo IS NOT NULL AND v_custo < 0 THEN RAISE EXCEPTION 'Custo negativo em %.', f.codigo; END IF;
+                INSERT INTO movimentos_ferramentaria
+                    (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, termo_numero, observacao, usuario)
+                VALUES ('ENTRADA', f.codigo, v_qtd, v_custo, v_saldo + v_qtd, v_numero, 'Carga inicial (já estava com o técnico)', p_usuario),
+                       ('SAIDA_TERMO', f.codigo, -v_qtd, v_custo, v_saldo, v_numero, NULL, p_usuario);
+            ELSE
+                IF v_qtd > v_saldo THEN
+                    RAISE EXCEPTION 'Saldo da ferramentaria insuficiente para % (disponível %, pedido %).',
+                        f.codigo, v_saldo, v_qtd;
+                END IF;
+                v_custo := coalesce(f.custo_medio, f.custo_reposicao);
+                UPDATE ferramentas SET estoque = v_saldo - v_qtd WHERE codigo = f.codigo;
+                INSERT INTO movimentos_ferramentaria
+                    (tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos, termo_numero, usuario)
+                VALUES ('SAIDA_TERMO', f.codigo, -v_qtd, v_custo, v_saldo - v_qtd, v_numero, p_usuario);
+            END IF;
+        END IF;
+
+        INSERT INTO posse_ferramenta
+            (termo_origem, matricula, cod_ferramenta, descricao_ferramenta, patrimonio, quantidade,
+             custo_unitario, condicao_entrega, modo, data_prevista_devolucao)
+        VALUES (v_numero, c.matricula, f.codigo, f.descricao, v_pat, v_qtd,
+                round(v_custo, 2), v_cond, p_tipo,
+                CASE WHEN p_tipo = 'EMPRESTIMO' THEN p_data_prevista END);
+    END LOOP;
+
+    RETURN v_numero;
+END;
+$$;
+
+
+--
+-- Name: ferr_marcar_termo_assinado(bigint, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ferr_marcar_termo_assinado(p_numero bigint, p_usuario text) RETURNS text
+    LANGUAGE plpgsql
+    AS $$
+DECLARE v_status TEXT;
+BEGIN
+    SELECT status INTO v_status FROM termos_ferramenta WHERE numero = p_numero FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Termo % não encontrado.', p_numero; END IF;
+    IF v_status = 'ASSINADO' THEN RETURN v_status; END IF;
+    IF v_status <> 'EMITIDO' THEN
+        RAISE EXCEPTION 'O termo % está % e não pode ser marcado como assinado.', p_numero, v_status;
+    END IF;
+    UPDATE termos_ferramenta
+       SET status = 'ASSINADO', assinado_em = now(), assinatura_registrada_por = p_usuario
+     WHERE numero = p_numero;
+    RETURN 'ASSINADO';
+END;
+$$;
+
+
+--
+-- Name: ferr_movimentar_ferramentaria(uuid, text, text, numeric, numeric, text[], text, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ferr_movimentar_ferramentaria(p_chave uuid, p_cod_ferramenta text, p_tipo text, p_quantidade numeric, p_custo_unitario numeric, p_patrimonios text[], p_documento text, p_observacao text, p_usuario text) RETURNS numeric
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    f        ferramentas%ROWTYPE;
+    v_saldo  NUMERIC;
+    v_novo   NUMERIC;
+    v_pat    TEXT;
+    v_qtd_pat INTEGER;
+    v_i      INTEGER;
+BEGIN
+    IF p_chave IS NULL THEN RAISE EXCEPTION 'Chave de idempotência ausente.'; END IF;
+    IF coalesce(trim(p_usuario), '') = '' THEN RAISE EXCEPTION 'Usuário não informado.'; END IF;
+    -- Duas chamadas simultâneas com a mesma chave: a segunda espera a primeira terminar.
+    PERFORM pg_advisory_xact_lock(hashtext('ferr_mov:' || p_chave::TEXT));
+    -- Já gravado (clique duplo ou repetição após queda de rede): devolve o saldo atual.
+    IF EXISTS (SELECT 1 FROM movimentos_ferramentaria WHERE chave_idempotencia = p_chave) THEN
+        SELECT estoque INTO v_saldo FROM ferramentas WHERE codigo = p_cod_ferramenta;
+        RETURN v_saldo;
+    END IF;
+
+    SELECT * INTO f FROM ferramentas WHERE codigo = p_cod_ferramenta FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Ferramenta % não encontrada.', p_cod_ferramenta; END IF;
+    IF NOT f.ativo THEN RAISE EXCEPTION 'A ferramenta % está inativa.', f.codigo; END IF;
+    IF p_custo_unitario IS NOT NULL AND p_custo_unitario < 0 THEN
+        RAISE EXCEPTION 'Custo unitário não pode ser negativo.';
+    END IF;
+    v_saldo := coalesce(f.estoque, 0);
+
+    IF p_tipo = 'ENTRADA' THEN
+        IF p_quantidade IS NULL OR p_quantidade <= 0 THEN
+            RAISE EXCEPTION 'A quantidade da entrada deve ser maior que zero.';
+        END IF;
+        IF f.controla_patrimonio THEN
+            v_qtd_pat := coalesce(array_length(p_patrimonios, 1), 0);
+            IF p_quantidade <> trunc(p_quantidade) OR v_qtd_pat <> p_quantidade THEN
+                RAISE EXCEPTION 'A ferramenta % é controlada por patrimônio: informe um número de patrimônio para cada unidade (% informados para quantidade %).',
+                    f.codigo, v_qtd_pat, p_quantidade;
+            END IF;
+            v_novo := v_saldo;
+            FOR v_i IN 1 .. v_qtd_pat LOOP
+                v_pat := upper(trim(coalesce(p_patrimonios[v_i], '')));
+                IF v_pat = '' THEN RAISE EXCEPTION 'Número de patrimônio vazio.'; END IF;
+                IF EXISTS (SELECT 1 FROM patrimonios_ferramenta WHERE numero = v_pat) THEN
+                    RAISE EXCEPTION 'O patrimônio % já está cadastrado.', v_pat;
+                END IF;
+                INSERT INTO patrimonios_ferramenta (numero, cod_ferramenta, custo_aquisicao, situacao, criado_por)
+                VALUES (v_pat, f.codigo, p_custo_unitario, 'FERRAMENTARIA', p_usuario);
+                v_novo := v_novo + 1;
+                -- a chave vai só no 1º movimento (é única); os demais ficam no mesmo commit
+                INSERT INTO movimentos_ferramentaria
+                    (chave_idempotencia, tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos,
+                     patrimonio, documento, observacao, usuario)
+                VALUES (CASE WHEN v_i = 1 THEN p_chave END,
+                        'ENTRADA', f.codigo, 1, p_custo_unitario, v_novo,
+                        v_pat, nullif(trim(p_documento), ''), nullif(trim(p_observacao), ''), p_usuario);
+            END LOOP;
+        ELSE
+            IF p_patrimonios IS NOT NULL AND array_length(p_patrimonios, 1) > 0 THEN
+                RAISE EXCEPTION 'A ferramenta % não é controlada por patrimônio.', f.codigo;
+            END IF;
+            v_novo := v_saldo + p_quantidade;
+            INSERT INTO movimentos_ferramentaria
+                (chave_idempotencia, tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos,
+                 documento, observacao, usuario)
+            VALUES (p_chave, 'ENTRADA', f.codigo, p_quantidade, p_custo_unitario, v_novo,
+                    nullif(trim(p_documento), ''), nullif(trim(p_observacao), ''), p_usuario);
+        END IF;
+        -- Custo médio ponderado, só com entradas que têm custo.
+        -- v_saldo ainda é o saldo ANTES da entrada.
+        IF p_custo_unitario IS NOT NULL THEN
+            f.custo_medio := CASE
+                WHEN f.custo_medio IS NULL OR v_saldo <= 0 THEN p_custo_unitario
+                ELSE (v_saldo * f.custo_medio + p_quantidade * p_custo_unitario) / v_novo
+            END;
+        END IF;
+        UPDATE ferramentas SET estoque = v_novo, custo_medio = f.custo_medio WHERE codigo = f.codigo;
+        RETURN v_novo;
+
+    ELSIF p_tipo = 'AJUSTE' THEN
+        IF f.controla_patrimonio THEN
+            RAISE EXCEPTION 'Ferramentas com patrimônio não recebem ajuste de quantidade: use entrada (novo patrimônio) ou a baixa por ocorrência.';
+        END IF;
+        IF p_quantidade IS NULL OR p_quantidade = 0 THEN
+            RAISE EXCEPTION 'Informe a quantidade do ajuste (positiva ou negativa).';
+        END IF;
+        IF length(coalesce(trim(p_observacao), '')) < 5 THEN
+            RAISE EXCEPTION 'Informe a justificativa do ajuste (mínimo 5 caracteres).';
+        END IF;
+        v_novo := v_saldo + p_quantidade;
+        IF v_novo < 0 THEN
+            RAISE EXCEPTION 'O ajuste deixaria o saldo negativo (saldo %, ajuste %).', v_saldo, p_quantidade;
+        END IF;
+        INSERT INTO movimentos_ferramentaria
+            (chave_idempotencia, tipo, cod_ferramenta, quantidade, custo_unitario, saldo_apos,
+             documento, observacao, usuario)
+        VALUES (p_chave, 'AJUSTE', f.codigo, p_quantidade, f.custo_medio, v_novo,
+                nullif(trim(p_documento), ''), trim(p_observacao), p_usuario);
+        UPDATE ferramentas SET estoque = v_novo WHERE codigo = f.codigo;
+        RETURN v_novo;
+    END IF;
+
+    RAISE EXCEPTION 'Tipo de movimento inválido: %', p_tipo;
+END;
+$$;
+
+
+--
+-- Name: ferr_movimentos_imutavel(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ferr_movimentos_imutavel() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- Única exceção: apagar dados de simulação (ferramentas com código TESTE_*),
+    -- para a limpeza obrigatória após os testes reais (CHECKLIST, passo 3).
+    IF TG_OP = 'DELETE' AND OLD.cod_ferramenta LIKE 'TESTE\_%' THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'O registro de movimentos da ferramentaria não pode ser alterado nem apagado.';
 END;
 $$;
 
@@ -2367,8 +2875,8 @@ BEGIN
   BEGIN
     generated_id := gen_random_uuid();
 
-    -- Check if payload has an 'id' key, if not, add the generated UUID
-    IF payload ? 'id' THEN
+    -- Add the generated UUID as 'id' to object payloads that don't have one
+    IF jsonb_typeof(payload) <> 'object' OR payload ? 'id' THEN
       final_payload := payload;
     ELSE
       final_payload := jsonb_set(payload, '{id}', to_jsonb(generated_id));
@@ -4747,6 +5255,8 @@ CREATE TABLE auth.custom_oauth_providers (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     custom_claims_allowlist text[] DEFAULT '{}'::text[] NOT NULL,
+    client_auth_method text DEFAULT 'client_secret'::text NOT NULL,
+    client_assertion_audience text,
     CONSTRAINT custom_oauth_providers_authorization_url_https CHECK (((authorization_url IS NULL) OR (authorization_url ~~ 'https://%'::text))),
     CONSTRAINT custom_oauth_providers_authorization_url_length CHECK (((authorization_url IS NULL) OR (char_length(authorization_url) <= 2048))),
     CONSTRAINT custom_oauth_providers_client_id_length CHECK (((char_length(client_id) >= 1) AND (char_length(client_id) <= 512))),
@@ -5435,6 +5945,24 @@ CREATE TABLE public.centros_distribuicao (
 
 
 --
+-- Name: colaboradores; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.colaboradores (
+    matricula text NOT NULL,
+    nome text NOT NULL,
+    funcao text,
+    cod_filial integer NOT NULL,
+    ativo boolean DEFAULT true NOT NULL,
+    data_desligamento date,
+    criado_por text,
+    criado_em timestamp with time zone DEFAULT now() NOT NULL,
+    atualizado_por text,
+    atualizado_em timestamp with time zone
+);
+
+
+--
 -- Name: configuracoes_sistema; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5573,11 +6101,16 @@ CREATE TABLE public.estoque_cd (
 CREATE TABLE public.ferramentas (
     codigo text NOT NULL,
     descricao text NOT NULL,
-    tipo_controle text NOT NULL,
+    tipo_controle text,
     estoque double precision DEFAULT 0 NOT NULL,
     ativo boolean DEFAULT true NOT NULL,
     cod_tipo text,
     tipo text,
+    custo_reposicao numeric(12,2),
+    custo_medio numeric(14,4),
+    controla_patrimonio boolean DEFAULT false NOT NULL,
+    CONSTRAINT ck_ferramentas_custo_reposicao CHECK (((custo_reposicao IS NULL) OR (custo_reposicao >= (0)::numeric))),
+    CONSTRAINT ck_ferramentas_estoque_nao_negativo CHECK ((estoque >= (0)::double precision)),
     CONSTRAINT ferramentas_tipo_controle_check CHECK ((tipo_controle = ANY (ARRAY['INVENTARIO_TECNICO'::text, 'ESTOQUE'::text])))
 );
 
@@ -6109,6 +6642,110 @@ CREATE TABLE public.material_endereco (
 
 
 --
+-- Name: movimentos_ferramentaria; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.movimentos_ferramentaria (
+    id bigint NOT NULL,
+    criado_em timestamp with time zone DEFAULT now() NOT NULL,
+    chave_idempotencia uuid,
+    tipo text NOT NULL,
+    cod_ferramenta text NOT NULL,
+    quantidade numeric(12,3) NOT NULL,
+    custo_unitario numeric(12,2),
+    saldo_apos numeric(12,3) NOT NULL,
+    patrimonio text,
+    termo_numero bigint,
+    documento text,
+    observacao text,
+    usuario text NOT NULL,
+    CONSTRAINT movimentos_ferramentaria_tipo_check CHECK ((tipo = ANY (ARRAY['ENTRADA'::text, 'AJUSTE'::text, 'SAIDA_TERMO'::text, 'DEVOLUCAO'::text, 'BAIXA'::text, 'ESTORNO'::text])))
+);
+
+
+--
+-- Name: movimentos_ferramentaria_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.movimentos_ferramentaria_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: movimentos_ferramentaria_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.movimentos_ferramentaria_id_seq OWNED BY public.movimentos_ferramentaria.id;
+
+
+--
+-- Name: patrimonios_ferramenta; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.patrimonios_ferramenta (
+    numero text NOT NULL,
+    cod_ferramenta text NOT NULL,
+    custo_aquisicao numeric(12,2),
+    situacao text DEFAULT 'FERRAMENTARIA'::text NOT NULL,
+    criado_por text,
+    criado_em timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT patrimonios_ferramenta_situacao_check CHECK ((situacao = ANY (ARRAY['FERRAMENTARIA'::text, 'EM_POSSE'::text, 'DANIFICADA'::text, 'PERDIDA'::text, 'BAIXADA'::text])))
+);
+
+
+--
+-- Name: posse_ferramenta; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.posse_ferramenta (
+    id bigint NOT NULL,
+    termo_origem bigint NOT NULL,
+    termo_baixa bigint,
+    matricula text NOT NULL,
+    cod_ferramenta text NOT NULL,
+    descricao_ferramenta text,
+    patrimonio text,
+    quantidade numeric(12,3) NOT NULL,
+    qtd_devolvida numeric(12,3) DEFAULT 0 NOT NULL,
+    custo_unitario numeric(12,2),
+    condicao_entrega text DEFAULT 'NOVA'::text NOT NULL,
+    modo text NOT NULL,
+    data_prevista_devolucao date,
+    situacao text DEFAULT 'EM_POSSE'::text NOT NULL,
+    criado_em timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT posse_ferramenta_check CHECK ((qtd_devolvida <= quantidade)),
+    CONSTRAINT posse_ferramenta_condicao_entrega_check CHECK ((condicao_entrega = ANY (ARRAY['NOVA'::text, 'USADA_BOA'::text]))),
+    CONSTRAINT posse_ferramenta_modo_check CHECK ((modo = ANY (ARRAY['ENTREGA'::text, 'EMPRESTIMO'::text]))),
+    CONSTRAINT posse_ferramenta_qtd_devolvida_check CHECK ((qtd_devolvida >= (0)::numeric)),
+    CONSTRAINT posse_ferramenta_quantidade_check CHECK ((quantidade > (0)::numeric)),
+    CONSTRAINT posse_ferramenta_situacao_check CHECK ((situacao = ANY (ARRAY['EM_POSSE'::text, 'DEVOLVIDA'::text, 'DANIFICADA'::text, 'PERDIDA'::text])))
+);
+
+
+--
+-- Name: posse_ferramenta_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.posse_ferramenta_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: posse_ferramenta_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.posse_ferramenta_id_seq OWNED BY public.posse_ferramenta.id;
+
+
+--
 -- Name: saidas; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6145,6 +6782,18 @@ CREATE VIEW public.saidas_resumo AS
     cod_filial,
     filial
    FROM public.saidas;
+
+
+--
+-- Name: seq_termo_ferramenta; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.seq_termo_ferramenta
+    START WITH 70000001
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
 
 
 --
@@ -6426,6 +7075,36 @@ CREATE TABLE public.subconjuntos (
     nome text NOT NULL,
     ativo boolean DEFAULT true NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: termos_ferramenta; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.termos_ferramenta (
+    numero bigint DEFAULT nextval('public.seq_termo_ferramenta'::regclass) NOT NULL,
+    chave_idempotencia uuid,
+    tipo text NOT NULL,
+    matricula text NOT NULL,
+    nome_colaborador text NOT NULL,
+    funcao text,
+    cod_filial integer,
+    nome_filial text,
+    data_prevista_devolucao date,
+    carga_inicial boolean DEFAULT false NOT NULL,
+    status text DEFAULT 'EMITIDO'::text NOT NULL,
+    observacao text,
+    registrado_por text NOT NULL,
+    criado_em timestamp with time zone DEFAULT now() NOT NULL,
+    assinado_em timestamp with time zone,
+    assinatura_registrada_por text,
+    chave_correcao uuid,
+    correcoes integer DEFAULT 0 NOT NULL,
+    corrigido_em timestamp with time zone,
+    corrigido_por text,
+    CONSTRAINT termos_ferramenta_status_check CHECK ((status = ANY (ARRAY['EMITIDO'::text, 'ASSINADO'::text, 'CANCELADO'::text]))),
+    CONSTRAINT termos_ferramenta_tipo_check CHECK ((tipo = ANY (ARRAY['ENTREGA'::text, 'EMPRESTIMO'::text, 'DEVOLUCAO'::text, 'TRANSFERENCIA'::text, 'CIENCIA_DESCONTO'::text])))
 );
 
 
@@ -6934,6 +7613,20 @@ ALTER TABLE ONLY public.log_exclusoes_item_sc ALTER COLUMN id SET DEFAULT nextva
 
 
 --
+-- Name: movimentos_ferramentaria id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.movimentos_ferramentaria ALTER COLUMN id SET DEFAULT nextval('public.movimentos_ferramentaria_id_seq'::regclass);
+
+
+--
+-- Name: posse_ferramenta id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.posse_ferramenta ALTER COLUMN id SET DEFAULT nextval('public.posse_ferramenta_id_seq'::regclass);
+
+
+--
 -- Name: solicitacoes_correcao_entrada id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -7298,6 +7991,14 @@ ALTER TABLE ONLY public.centros_distribuicao
 
 
 --
+-- Name: colaboradores colaboradores_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.colaboradores
+    ADD CONSTRAINT colaboradores_pkey PRIMARY KEY (matricula);
+
+
+--
 -- Name: configuracoes_sistema configuracoes_sistema_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7490,6 +8191,38 @@ ALTER TABLE ONLY public.material_endereco
 
 
 --
+-- Name: movimentos_ferramentaria movimentos_ferramentaria_chave_idempotencia_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.movimentos_ferramentaria
+    ADD CONSTRAINT movimentos_ferramentaria_chave_idempotencia_key UNIQUE (chave_idempotencia);
+
+
+--
+-- Name: movimentos_ferramentaria movimentos_ferramentaria_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.movimentos_ferramentaria
+    ADD CONSTRAINT movimentos_ferramentaria_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: patrimonios_ferramenta patrimonios_ferramenta_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.patrimonios_ferramenta
+    ADD CONSTRAINT patrimonios_ferramenta_pkey PRIMARY KEY (numero);
+
+
+--
+-- Name: posse_ferramenta posse_ferramenta_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.posse_ferramenta
+    ADD CONSTRAINT posse_ferramenta_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: saidas saidas_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7535,6 +8268,22 @@ ALTER TABLE ONLY public.solicitacoes_separacao
 
 ALTER TABLE ONLY public.subconjuntos
     ADD CONSTRAINT subconjuntos_pkey PRIMARY KEY (codigo);
+
+
+--
+-- Name: termos_ferramenta termos_ferramenta_chave_idempotencia_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.termos_ferramenta
+    ADD CONSTRAINT termos_ferramenta_chave_idempotencia_key UNIQUE (chave_idempotencia);
+
+
+--
+-- Name: termos_ferramenta termos_ferramenta_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.termos_ferramenta
+    ADD CONSTRAINT termos_ferramenta_pkey PRIMARY KEY (numero);
 
 
 --
@@ -8572,6 +9321,13 @@ CREATE INDEX idx_subconjuntos_categoria ON public.subconjuntos USING btree (cod_
 
 
 --
+-- Name: ix_colaboradores_filial; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_colaboradores_filial ON public.colaboradores USING btree (cod_filial, ativo);
+
+
+--
 -- Name: ix_inv_eventos; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8607,10 +9363,59 @@ CREATE INDEX ix_inventarios_resp ON public.inventarios USING btree (responsavel,
 
 
 --
+-- Name: ix_mov_ferramentaria; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_mov_ferramentaria ON public.movimentos_ferramentaria USING btree (cod_ferramenta, criado_em DESC);
+
+
+--
+-- Name: ix_patrimonios_ferramenta; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_patrimonios_ferramenta ON public.patrimonios_ferramenta USING btree (cod_ferramenta, situacao);
+
+
+--
+-- Name: ix_posse_ferramenta_ferramenta; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_posse_ferramenta_ferramenta ON public.posse_ferramenta USING btree (cod_ferramenta, situacao);
+
+
+--
+-- Name: ix_posse_ferramenta_matricula; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_posse_ferramenta_matricula ON public.posse_ferramenta USING btree (matricula, situacao);
+
+
+--
+-- Name: ix_posse_ferramenta_termo; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_posse_ferramenta_termo ON public.posse_ferramenta USING btree (termo_origem);
+
+
+--
+-- Name: ix_termos_ferramenta_matricula; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_termos_ferramenta_matricula ON public.termos_ferramenta USING btree (matricula, criado_em DESC);
+
+
+--
 -- Name: uq_subconjuntos_nome_categoria; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX uq_subconjuntos_nome_categoria ON public.subconjuntos USING btree (cod_categoria, upper(nome));
+
+
+--
+-- Name: ux_posse_patrimonio_em_posse; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_posse_patrimonio_em_posse ON public.posse_ferramenta USING btree (patrimonio) WHERE ((situacao = 'EM_POSSE'::text) AND (patrimonio IS NOT NULL));
 
 
 --
@@ -8667,6 +9472,13 @@ CREATE UNIQUE INDEX buckets_analytics_unique_name_idx ON storage.buckets_analyti
 --
 
 CREATE INDEX idx_multipart_uploads_list ON storage.s3_multipart_uploads USING btree (bucket_id, key, created_at);
+
+
+--
+-- Name: idx_multipart_uploads_parts_upload_part; Type: INDEX; Schema: storage; Owner: -
+--
+
+CREATE INDEX idx_multipart_uploads_parts_upload_part ON storage.s3_multipart_uploads_parts USING btree (upload_id, part_number);
 
 
 --
@@ -8751,6 +9563,13 @@ CREATE UNIQUE INDEX vector_indexes_name_bucket_id_idx ON storage.vector_indexes 
 --
 
 CREATE TRIGGER tg_inv_eventos_imutavel BEFORE DELETE OR UPDATE ON public.inventario_eventos FOR EACH ROW EXECUTE FUNCTION public.inv_eventos_imutavel();
+
+
+--
+-- Name: movimentos_ferramentaria tg_movimentos_ferramentaria_imutavel; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER tg_movimentos_ferramentaria_imutavel BEFORE DELETE OR UPDATE ON public.movimentos_ferramentaria FOR EACH ROW EXECUTE FUNCTION public.ferr_movimentos_imutavel();
 
 
 --
@@ -9093,11 +9912,75 @@ ALTER TABLE ONLY public.material_endereco
 
 
 --
+-- Name: movimentos_ferramentaria movimentos_ferramentaria_cod_ferramenta_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.movimentos_ferramentaria
+    ADD CONSTRAINT movimentos_ferramentaria_cod_ferramenta_fkey FOREIGN KEY (cod_ferramenta) REFERENCES public.ferramentas(codigo);
+
+
+--
+-- Name: patrimonios_ferramenta patrimonios_ferramenta_cod_ferramenta_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.patrimonios_ferramenta
+    ADD CONSTRAINT patrimonios_ferramenta_cod_ferramenta_fkey FOREIGN KEY (cod_ferramenta) REFERENCES public.ferramentas(codigo);
+
+
+--
+-- Name: posse_ferramenta posse_ferramenta_cod_ferramenta_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.posse_ferramenta
+    ADD CONSTRAINT posse_ferramenta_cod_ferramenta_fkey FOREIGN KEY (cod_ferramenta) REFERENCES public.ferramentas(codigo);
+
+
+--
+-- Name: posse_ferramenta posse_ferramenta_matricula_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.posse_ferramenta
+    ADD CONSTRAINT posse_ferramenta_matricula_fkey FOREIGN KEY (matricula) REFERENCES public.colaboradores(matricula);
+
+
+--
+-- Name: posse_ferramenta posse_ferramenta_patrimonio_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.posse_ferramenta
+    ADD CONSTRAINT posse_ferramenta_patrimonio_fkey FOREIGN KEY (patrimonio) REFERENCES public.patrimonios_ferramenta(numero);
+
+
+--
+-- Name: posse_ferramenta posse_ferramenta_termo_baixa_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.posse_ferramenta
+    ADD CONSTRAINT posse_ferramenta_termo_baixa_fkey FOREIGN KEY (termo_baixa) REFERENCES public.termos_ferramenta(numero);
+
+
+--
+-- Name: posse_ferramenta posse_ferramenta_termo_origem_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.posse_ferramenta
+    ADD CONSTRAINT posse_ferramenta_termo_origem_fkey FOREIGN KEY (termo_origem) REFERENCES public.termos_ferramenta(numero);
+
+
+--
 -- Name: subconjuntos subconjuntos_cod_categoria_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.subconjuntos
     ADD CONSTRAINT subconjuntos_cod_categoria_fkey FOREIGN KEY (cod_categoria) REFERENCES public.categorias(codigo);
+
+
+--
+-- Name: termos_ferramenta termos_ferramenta_matricula_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.termos_ferramenta
+    ADD CONSTRAINT termos_ferramenta_matricula_fkey FOREIGN KEY (matricula) REFERENCES public.colaboradores(matricula);
 
 
 --
@@ -9269,6 +10152,12 @@ ALTER TABLE auth.sso_providers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE auth.users ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: colaboradores; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.colaboradores ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: configuracoes_sistema; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -9347,6 +10236,24 @@ ALTER TABLE public.log_exclusoes_item_sc ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.material_endereco ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: movimentos_ferramentaria; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.movimentos_ferramentaria ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: patrimonios_ferramenta; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.patrimonios_ferramenta ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: posse_ferramenta; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.posse_ferramenta ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: solicitacoes_separacao; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -9357,6 +10264,12 @@ ALTER TABLE public.solicitacoes_separacao ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.subconjuntos ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: termos_ferramenta; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.termos_ferramenta ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: tipos_ferramenta; Type: ROW SECURITY; Schema: public; Owner: -
@@ -9499,5 +10412,5 @@ CREATE EVENT TRIGGER pgrst_drop_watch ON sql_drop
 -- PostgreSQL database dump complete
 --
 
-\unrestrict aatzgwZbQtQI49SnK4FtJ2kxoaCTl68OHsq63VnvoUqJssNdDiPBfvVRm1mEG47
+\unrestrict PRPMVju1TZLuu8oN934nM2VkmXgV3CiAZLk5kTobzyWbA0e9Mvs262KFCm6DFz1
 
