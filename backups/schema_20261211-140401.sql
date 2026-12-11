@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict tMlmbkDdGALcDxe6iUKtYbfFqk7TyOWYxemQd8Gt8a9rT2d0dn8mSzNTvMsKYg4
+\restrict aSoVxezYYUteWwoozeUfFily6koupqtzf3DoaQuzbcAkgvpr2IYvDv9Q0bEFlgX
 
 -- Dumped from database version 17.6
 -- Dumped by pg_dump version 17.12 (Ubuntu 17.12-1.pgdg26.04+1)
@@ -1238,6 +1238,68 @@ $$;
 
 
 --
+-- Name: ferr_emitir_termos_lote(uuid, text, date, boolean, text, text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ferr_emitir_termos_lote(p_chave uuid, p_tipo text, p_data_prevista date, p_carga_inicial boolean, p_observacao text, p_usuario text, p_termos jsonb) RETURNS bigint[]
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_numeros  BIGINT[] := ARRAY[]::BIGINT[];
+    v_numero   BIGINT;
+    t          JSONB;
+    v_i        INTEGER := 0;
+    v_mat      TEXT;
+    v_vistos   TEXT[] := ARRAY[]::TEXT[];
+    v_nome     TEXT;
+BEGIN
+    IF p_chave IS NULL THEN RAISE EXCEPTION 'Chave de idempotência ausente.'; END IF;
+    -- Duas chamadas simultâneas com a mesma chave: a segunda espera a primeira terminar.
+    PERFORM pg_advisory_xact_lock(hashtext('ferr_lote:' || p_chave::TEXT));
+    SELECT array_agg(numero ORDER BY numero) INTO v_numeros FROM termos_ferramenta WHERE lote = p_chave;
+    IF v_numeros IS NOT NULL THEN RETURN v_numeros; END IF;
+    v_numeros := ARRAY[]::BIGINT[];
+
+    IF p_termos IS NULL OR jsonb_typeof(p_termos) <> 'array' OR jsonb_array_length(p_termos) = 0 THEN
+        RAISE EXCEPTION 'Inclua ao menos um colaborador no lote.';
+    END IF;
+    IF jsonb_array_length(p_termos) > 300 THEN
+        RAISE EXCEPTION 'Lote grande demais (máximo 300 colaboradores por vez).';
+    END IF;
+
+    FOR t IN SELECT * FROM jsonb_array_elements(p_termos) LOOP
+        v_i := v_i + 1;
+        v_mat := trim(coalesce(t->>'matricula', ''));
+        IF v_mat = '' THEN RAISE EXCEPTION 'Há colaborador sem CPF no lote.'; END IF;
+        IF v_mat = ANY (v_vistos) THEN
+            RAISE EXCEPTION 'O colaborador % aparece duas vezes no lote.', v_mat;
+        END IF;
+        v_vistos := v_vistos || v_mat;
+        SELECT nome INTO v_nome FROM colaboradores WHERE matricula = v_mat;
+
+        BEGIN
+            -- Chave própria de cada termo, derivada da chave do lote (determinística).
+            v_numero := ferr_emitir_termo(
+                md5(p_chave::TEXT || ':' || v_i::TEXT)::UUID, p_tipo, v_mat, p_data_prevista,
+                p_carga_inicial, p_observacao, p_usuario, t->'itens');
+        EXCEPTION WHEN OTHERS THEN
+            RAISE EXCEPTION '%: %', coalesce(v_nome, v_mat), SQLERRM;
+        END;
+
+        UPDATE termos_ferramenta
+           SET lote = p_chave,
+               id_kit = nullif(t->>'id_kit', '')::BIGINT,
+               nome_kit = nullif(trim(coalesce(t->>'nome_kit', '')), '')
+         WHERE numero = v_numero;
+        v_numeros := v_numeros || v_numero;
+    END LOOP;
+
+    RETURN v_numeros;
+END;
+$$;
+
+
+--
 -- Name: ferr_marcar_termo_assinado(bigint, text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1385,6 +1447,67 @@ BEGIN
         RETURN OLD;
     END IF;
     RAISE EXCEPTION 'O registro de movimentos da ferramentaria não pode ser alterado nem apagado.';
+END;
+$$;
+
+
+--
+-- Name: ferr_salvar_kit(bigint, text, text, jsonb, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ferr_salvar_kit(p_id bigint, p_nome text, p_funcao text, p_itens jsonb, p_usuario text) RETURNS bigint
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_id    BIGINT;
+    v_nome  TEXT := trim(coalesce(p_nome, ''));
+    it      JSONB;
+    f       ferramentas%ROWTYPE;
+    v_cod   TEXT;
+    v_qtd   NUMERIC;
+BEGIN
+    IF coalesce(trim(p_usuario), '') = '' THEN RAISE EXCEPTION 'Usuário não informado.'; END IF;
+    IF v_nome = '' THEN RAISE EXCEPTION 'Informe o nome do kit.'; END IF;
+    IF p_itens IS NULL OR jsonb_typeof(p_itens) <> 'array' OR jsonb_array_length(p_itens) = 0 THEN
+        RAISE EXCEPTION 'Inclua ao menos uma ferramenta no kit.';
+    END IF;
+    IF EXISTS (SELECT 1 FROM kits_ferramenta
+                WHERE upper(nome) = upper(v_nome) AND (p_id IS NULL OR id <> p_id)) THEN
+        RAISE EXCEPTION 'Já existe um kit com o nome %.', v_nome;
+    END IF;
+
+    IF p_id IS NULL THEN
+        INSERT INTO kits_ferramenta (nome, funcao_sugerida, criado_por)
+        VALUES (v_nome, nullif(trim(coalesce(p_funcao, '')), ''), p_usuario)
+        RETURNING id INTO v_id;
+    ELSE
+        SELECT id INTO v_id FROM kits_ferramenta WHERE id = p_id FOR UPDATE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Kit % não encontrado.', p_id; END IF;
+        UPDATE kits_ferramenta
+           SET nome = v_nome, funcao_sugerida = nullif(trim(coalesce(p_funcao, '')), ''),
+               atualizado_por = p_usuario, atualizado_em = now()
+         WHERE id = v_id;
+        DELETE FROM kits_ferramenta_itens WHERE id_kit = v_id;
+    END IF;
+
+    FOR it IN SELECT * FROM jsonb_array_elements(p_itens) LOOP
+        v_cod := upper(trim(coalesce(it->>'cod_ferramenta', '')));
+        v_qtd := coalesce((it->>'quantidade')::NUMERIC, 0);
+        SELECT * INTO f FROM ferramentas WHERE codigo = v_cod;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Ferramenta % não encontrada.', v_cod; END IF;
+        IF NOT f.ativo THEN RAISE EXCEPTION 'A ferramenta % está inativa.', f.codigo; END IF;
+        IF v_qtd <= 0 THEN RAISE EXCEPTION 'Quantidade inválida para %.', f.codigo; END IF;
+        IF f.controla_patrimonio AND v_qtd <> trunc(v_qtd) THEN
+            RAISE EXCEPTION 'A ferramenta % é controlada por número: a quantidade precisa ser inteira.', f.codigo;
+        END IF;
+        IF EXISTS (SELECT 1 FROM kits_ferramenta_itens WHERE id_kit = v_id AND cod_ferramenta = f.codigo) THEN
+            RAISE EXCEPTION 'A ferramenta % aparece duas vezes no kit.', f.codigo;
+        END IF;
+        INSERT INTO kits_ferramenta_itens (id_kit, cod_ferramenta, quantidade)
+        VALUES (v_id, f.codigo, v_qtd);
+    END LOOP;
+
+    RETURN v_id;
 END;
 $$;
 
@@ -6387,6 +6510,48 @@ CREATE TABLE public.itens_solicitacao_separacao (
 
 
 --
+-- Name: kits_ferramenta; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.kits_ferramenta (
+    id bigint NOT NULL,
+    nome text NOT NULL,
+    funcao_sugerida text,
+    ativo boolean DEFAULT true NOT NULL,
+    criado_por text,
+    criado_em timestamp with time zone DEFAULT now() NOT NULL,
+    atualizado_por text,
+    atualizado_em timestamp with time zone
+);
+
+
+--
+-- Name: kits_ferramenta_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.kits_ferramenta ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (
+    SEQUENCE NAME public.kits_ferramenta_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: kits_ferramenta_itens; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.kits_ferramenta_itens (
+    id_kit bigint NOT NULL,
+    cod_ferramenta text NOT NULL,
+    quantidade numeric(12,3) NOT NULL,
+    CONSTRAINT kits_ferramenta_itens_quantidade_check CHECK ((quantidade > (0)::numeric))
+);
+
+
+--
 -- Name: localizacoes; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -7103,6 +7268,9 @@ CREATE TABLE public.termos_ferramenta (
     correcoes integer DEFAULT 0 NOT NULL,
     corrigido_em timestamp with time zone,
     corrigido_por text,
+    id_kit bigint,
+    nome_kit text,
+    lote uuid,
     CONSTRAINT termos_ferramenta_status_check CHECK ((status = ANY (ARRAY['EMITIDO'::text, 'ASSINADO'::text, 'CANCELADO'::text]))),
     CONSTRAINT termos_ferramenta_tipo_check CHECK ((tipo = ANY (ARRAY['ENTREGA'::text, 'EMPRESTIMO'::text, 'DEVOLUCAO'::text, 'TRANSFERENCIA'::text, 'CIENCIA_DESCONTO'::text])))
 );
@@ -8124,6 +8292,22 @@ ALTER TABLE ONLY public.inventarios
 
 ALTER TABLE ONLY public.itens_solicitacao_separacao
     ADD CONSTRAINT itens_solicitacao_separacao_pkey PRIMARY KEY (numero, item);
+
+
+--
+-- Name: kits_ferramenta_itens kits_ferramenta_itens_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kits_ferramenta_itens
+    ADD CONSTRAINT kits_ferramenta_itens_pkey PRIMARY KEY (id_kit, cod_ferramenta);
+
+
+--
+-- Name: kits_ferramenta kits_ferramenta_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kits_ferramenta
+    ADD CONSTRAINT kits_ferramenta_pkey PRIMARY KEY (id);
 
 
 --
@@ -9363,6 +9547,13 @@ CREATE INDEX ix_inventarios_resp ON public.inventarios USING btree (responsavel,
 
 
 --
+-- Name: ix_kits_ferramenta_itens_ferr; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_kits_ferramenta_itens_ferr ON public.kits_ferramenta_itens USING btree (cod_ferramenta);
+
+
+--
 -- Name: ix_mov_ferramentaria; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9398,6 +9589,13 @@ CREATE INDEX ix_posse_ferramenta_termo ON public.posse_ferramenta USING btree (t
 
 
 --
+-- Name: ix_termos_ferramenta_lote; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_termos_ferramenta_lote ON public.termos_ferramenta USING btree (lote) WHERE (lote IS NOT NULL);
+
+
+--
 -- Name: ix_termos_ferramenta_matricula; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9409,6 +9607,13 @@ CREATE INDEX ix_termos_ferramenta_matricula ON public.termos_ferramenta USING bt
 --
 
 CREATE UNIQUE INDEX uq_subconjuntos_nome_categoria ON public.subconjuntos USING btree (cod_categoria, upper(nome));
+
+
+--
+-- Name: ux_kits_ferramenta_nome; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_kits_ferramenta_nome ON public.kits_ferramenta USING btree (upper(nome));
 
 
 --
@@ -9896,6 +10101,22 @@ ALTER TABLE ONLY public.itens_solicitacao_separacao
 
 
 --
+-- Name: kits_ferramenta_itens kits_ferramenta_itens_cod_ferramenta_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kits_ferramenta_itens
+    ADD CONSTRAINT kits_ferramenta_itens_cod_ferramenta_fkey FOREIGN KEY (cod_ferramenta) REFERENCES public.ferramentas(codigo);
+
+
+--
+-- Name: kits_ferramenta_itens kits_ferramenta_itens_id_kit_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.kits_ferramenta_itens
+    ADD CONSTRAINT kits_ferramenta_itens_id_kit_fkey FOREIGN KEY (id_kit) REFERENCES public.kits_ferramenta(id) ON DELETE CASCADE;
+
+
+--
 -- Name: materiais materiais_cod_subconjunto_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10212,6 +10433,18 @@ ALTER TABLE public.inventarios ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.itens_solicitacao_separacao ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: kits_ferramenta; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.kits_ferramenta ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: kits_ferramenta_itens; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.kits_ferramenta_itens ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: log_alertas_compras; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -10412,5 +10645,5 @@ CREATE EVENT TRIGGER pgrst_drop_watch ON sql_drop
 -- PostgreSQL database dump complete
 --
 
-\unrestrict tMlmbkDdGALcDxe6iUKtYbfFqk7TyOWYxemQd8Gt8a9rT2d0dn8mSzNTvMsKYg4
+\unrestrict aSoVxezYYUteWwoozeUfFily6koupqtzf3DoaQuzbcAkgvpr2IYvDv9Q0bEFlgX
 
